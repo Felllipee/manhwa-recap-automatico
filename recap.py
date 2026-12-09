@@ -10,19 +10,28 @@ Saída:   vídeo MP4 1920x1080 pronto para o YouTube + narração MP3
 
 Pipeline 100% automático (depois de ter as imagens do capítulo):
   1. corta tiras verticais longas (webtoon) em quadros, detectando
-     faixas brancas entre os quadros, em ordem de leitura;
+     faixas brancas entre os quadros (camada 1) e faixas de cor
+     uniforme entre os quadros (camada 2, para manhwa colorido onde
+     a calha não é branca), em ordem de leitura;
   2. gera o roteiro/narração a partir dos trechos (ou usa o roteiro
      passado em --script);
-  3. narra cada trecho com TTS e mede a duração real de cada áudio;
+  3. narra cada trecho com TTS e mede a duração real de cada áudio
+     (ou reutiliza os áudios já gerados com --reuse-audio, sem
+     gastar cota de TTS de novo);
   4. monta cada quadro em 1920x1080 com efeito Ken Burns (zoom/pan);
   5. concatena, cola o áudio e queima a legenda (.srt) — legenda
      pequena e discreta (fonte 14, sem destaque), para não roubar
-     a atenção do vídeo.
+     a atenção do vídeo;
+  6. gera thumbnail.jpg 1280x720 de verdade (painel mais impactante
+     + título em texto grande) e roda um QA gate (qa.txt) antes de
+     dizer PRONTO.
 
 Uso:
   python3 recap.py --images ./capitulo1 --script roteiro.json \
       --out ./saida --titulo "Solo Leveling Cap. 1 - Recap"
   python3 recap.py --images ./capitulo1 --script roteiro.txt --out ./saida
+  python3 recap.py --images ./capitulo1 --script roteiro.txt --out ./saida \
+      --reuse-audio   # re-renderiza sem gastar TTS de novo
 
 O roteiro .txt é dividido por linhas "---". Cada trecho vira um
 quadro, na ordem. Se houver mais quadros que trechos, os quadros
@@ -57,40 +66,88 @@ def ffprobe_duration(p):
     return float(r.stdout.strip())
 
 # ---------- 1. corte de quadros ----------
-def is_white_row(img, y, thresh=0.92):
-    """Uma linha é 'branca' se >=92% dos pixels forem quase brancos."""
-    from PIL import Image
+def row_stats(img, y):
+    """Amostra uma linha e devolve (fracao quase branca, desvio-padrao
+    maximo por canal, cor media). Uma so passada serve as 2 camadas."""
+    import math as _m
     px = img.load()
     w = img.width
     step = max(1, w // 200)
-    white = total = 0
+    n = 0
+    sr = sg = sb = sr2 = sg2 = sb2 = 0
+    white = 0
     for x in range(0, w, step):
         r, g, b = px[x, y][:3]
-        total += 1
+        n += 1
+        sr += r; sg += g; sb += b
+        sr2 += r * r; sg2 += g * g; sb2 += b * b
         if r > 235 and g > 235 and b > 235:
             white += 1
-    return total and white / total >= thresh
+    if not n:
+        return 0.0, 0.0, (0, 0, 0)
+    mr, mg, mb = sr / n, sg / n, sb / n
+    sd = max(_m.sqrt(max(sr2 / n - mr * mr, 0)),
+             _m.sqrt(max(sg2 / n - mg * mg, 0)),
+             _m.sqrt(max(sb2 / n - mb * mb, 0)))
+    return white / n, sd, (mr, mg, mb)
 
-def slice_strip(path, outdir, min_h=120):
-    """Corta uma tira vertical longa em quadros nas faixas brancas."""
-    from PIL import Image
-    img = Image.open(path).convert("RGB")
-    w, h = img.size
-    if h < 2 * w:  # não é tira longa: é um quadro só
-        out = outdir / path.name
-        img.save(out)
-        return [out]
-    # encontra faixas brancas contínuas com >= 8 px de altura
+def is_white_row(img, y, thresh=0.92):
+    """Uma linha e 'branca' se >=92% dos pixels forem quase brancos."""
+    frac, _, _ = row_stats(img, y)
+    return frac >= thresh
+
+def _runs(flags, min_len):
+    """Faixas continuas True com pelo menos min_len px -> [(inicio, fim)]."""
     gaps, start = [], None
-    for y in range(h):
-        if is_white_row(img, y):
+    for y, f in enumerate(flags):
+        if f:
             if start is None:
                 start = y
         else:
-            if start is not None and y - start >= 8:
+            if start is not None and y - start >= min_len:
                 gaps.append((start, y))
             start = None
-    cuts = [0] + [ (a+b)//2 for a, b in gaps ] + [h]
+    if start is not None and len(flags) - start >= min_len:
+        gaps.append((start, len(flags)))
+    return gaps
+
+def slice_strip(path, outdir, min_h=120):
+    """Corta uma tira vertical longa em quadros.
+    Camada 1: faixas brancas continuas >= 8 px (comportamento original).
+    Camada 2: faixas de cor uniforme continuas >= 20 px (manhwa
+    colorido, onde a calha nao e branca). Para nao cortar o meio de
+    um quadro de cor solida (ex.: ceu), a camada 2 so vale quando o
+    conteudo acima e abaixo da faixa muda de cor de forma clara.
+    """
+    from PIL import Image
+    img = Image.open(path).convert("RGB")
+    w, h = img.size
+    if h < 2 * w:  # nao e tira longa: e um quadro so
+        out = outdir / path.name
+        img.save(out)
+        return [out]
+    white_flags, uniform_flags, means = [], [], []
+    for y in range(h):
+        frac, sd, mean = row_stats(img, y)
+        white_flags.append(frac >= 0.92)
+        uniform_flags.append(sd < 10)
+        means.append(mean)
+    gaps = _runs(white_flags, 8)
+    # camada 2: faixa uniforme longa E com mudanca de conteudo dos lados
+    for a, b in _runs(uniform_flags, 20):
+        if any(a >= ga and b <= gb for ga, gb in gaps):
+            continue  # ja coberta pela camada branca
+        above = means[max(0, a - 12):a]
+        below = means[b:b + 12]
+        if not above or not below:
+            continue
+        ma = tuple(sum(c[i] for c in above) / len(above) for i in range(3))
+        mb = tuple(sum(c[i] for c in below) / len(below) for i in range(3))
+        dist = max(abs(ma[i] - mb[i]) for i in range(3))
+        if dist > 30:
+            gaps.append((a, b))
+    gaps.sort()
+    cuts = [0] + [(a + b) // 2 for a, b in gaps] + [h]
     panels = []
     for i in range(len(cuts) - 1):
         y0, y1 = cuts[i], cuts[i+1]
@@ -104,9 +161,18 @@ def slice_strip(path, outdir, min_h=120):
 
 def collect_panels(images_dir, workdir):
     from PIL import Image
+    import zipfile
+    # Aceita pasta com imagens OU um arquivo .zip com o capítulo dentro.
+    p = Path(images_dir)
+    if p.is_file() and p.suffix.lower() == ".zip":
+        zdir = workdir / "_zip"
+        zdir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(p) as z:
+            z.extractall(zdir)
+        images_dir = zdir
     panels = []
-    files = sorted(Path(images_dir).glob("*"))
-    files = [f for f in files if f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")]
+    files = sorted(Path(images_dir).glob("**/*"))
+    files = [f for f in files if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")]
     if not files:
         raise SystemExit(f"Nenhuma imagem em {images_dir}")
     for f in files:
@@ -134,14 +200,181 @@ def narrate(text, out_mp3, speaker=SPEAKER):
 
 # ---------- 4. vídeo ----------
 def panel_clip(panel, duration, out_mp4, zoom_in=True):
+    # Correções de Felipe em 2026-12-08:
+    # - sem zoom forte: imagem inteira, focada na cena/personagens;
+    # - fundo NUNCA preto: é a própria imagem expandida e desfocada,
+    #   preenchendo o 1920x1080 atrás do quadro;
+    # - efeito de câmera continua: pan lento (10% de margem), alternando
+    #   a direção a cada trecho, sem cortar os personagens.
     fps = 25
-    frames = max(25, int(duration * fps))
-    z = "min(zoom+0.0012,1.28)" if zoom_in else "max(1.28-0.0012*on,1.0)"
-    vf = (f"scale=3840:-2,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':"
-          f"y='ih/2-(ih/zoom/2)':d={frames}:s=1920x1080:fps={fps},format=yuv420p")
+    n = max(25, int(duration * fps))
+    # pan lento: 192 px na horizontal, 108 na vertical, ao longo do trecho
+    if zoom_in:
+        x, y = f"192*n/{n}", f"108*n/{n}"
+    else:
+        x, y = f"192-192*n/{n}", f"108-108*n/{n}"
+    fc = (
+        "[0:v]scale=1920:1080:force_original_aspect_ratio=increase,"
+        "crop=1920:1080,boxblur=20:5[bg];"
+        "[1:v]scale=2112:1188:force_original_aspect_ratio=decrease,"
+        f"pad=2112:1188:(ow-iw)/2:(oh-ih)/2:black,crop=1920:1080:x='{x}':y='{y}'[fg];"
+        "[bg][fg]overlay=0:0,"
+        "fade=t=in:st=0:d=0.4,"
+        f"fade=t=out:st={max(duration-0.4, 0.1)}:d=0.4,format=yuv420p"
+    )
     run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", str(panel),
-         "-vf", vf, "-t", str(duration), "-c:v", "libx264", "-pix_fmt", "yuv420p",
-         str(out_mp4)])
+         "-loop", "1", "-i", str(panel),
+         "-filter_complex", fc, "-t", str(duration), "-c:v", "libx264",
+         "-pix_fmt", "yuv420p", str(out_mp4)])
+
+# ---------- 5. thumbnail + QA ----------
+def _font(size):
+    from PIL import ImageFont
+    for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+              "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"):
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+def _wrap(draw, text, font, max_w):
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        t = (cur + " " + w).strip()
+        if draw.textlength(t, font=font) <= max_w:
+            cur = t
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines[:3]
+
+def pick_hero_panel(panels):
+    """Painel mais impactante: maior area x contraste. Empate -> o do meio."""
+    from PIL import Image, ImageStat
+    best, best_score = None, -1.0
+    scored = []
+    for p in panels:
+        im = Image.open(p).convert("L")
+        w, h = im.size
+        score = (w * h) * (ImageStat.Stat(im).stddev[0] + 1.0)
+        scored.append((score, p))
+        if score > best_score * 1.05:  # margem: empate fica com o do meio
+            best, best_score = p, score
+    if not scored:
+        return None
+    top = max(s for s, _ in scored)
+    near = [p for s, p in scored if s >= top * 0.95]
+    return near[len(near) // 2] if len(near) > 1 else best
+
+def make_thumbnail(panels, titulo, out_path):
+    """1280x720: fundo = proprio painel expandido e desfocado, painel
+    em destaque no centro, titulo em texto grande legivel. Nada externo."""
+    from PIL import Image, ImageFilter, ImageDraw, ImageEnhance
+    hero = pick_hero_panel(panels)
+    if hero is None:
+        return None
+    im = Image.open(hero).convert("RGB")
+    W, H = 1280, 720
+    # fundo cobre tudo: escala para cobrir e desfoca
+    scale = max(W / im.width, H / im.height)
+    bg = im.resize((int(im.width * scale) + 1, int(im.height * scale) + 1),
+                   Image.LANCZOS)
+    x = (bg.width - W) // 2; y = (bg.height - H) // 2
+    bg = bg.crop((x, y, x + W, y + H)).filter(ImageFilter.GaussianBlur(25))
+    bg = ImageEnhance.Brightness(bg).enhance(0.55)
+    thumb = bg
+    # painel em destaque: cabe em 1180x470 na parte de cima
+    fg = im.copy()
+    fg.thumbnail((1180, 470), Image.LANCZOS)
+    fx = (W - fg.width) // 2
+    thumb.paste(fg, (fx, 30))
+    # faixa escura embaixo + titulo
+    draw = ImageDraw.Draw(thumb)
+    draw.rectangle([0, 500, W, H], fill=(0, 0, 0, 180))
+    title = titulo.split("|")[0].strip()
+    title = re.sub(r"\s*-\s*recap\s*$", "", title, flags=re.I)
+    size = 74
+    while size > 30:
+        font = _font(size)
+        lines = _wrap(draw, title, font, W - 80)
+        if (len(lines) <= 3 and len(lines) * int(size * 1.15) <= H - 520
+                and all(draw.textlength(l, font=font) <= W - 80
+                         for l in lines)):
+            break
+        size -= 6
+    font = _font(size)
+    lines = _wrap(draw, title, font, W - 80)
+    total_h = len(lines) * int(size * 1.15)
+    ty = 508 + max(0, (H - 508 - total_h) // 2)
+    for line in lines:
+        lw = draw.textlength(line, font=font)
+        draw.text(((W - lw) / 2, ty), line, font=font, fill="white",
+                  stroke_width=3, stroke_fill="black")
+        ty += int(size * 1.15)
+    thumb.save(out_path, quality=90)
+    return out_path
+
+def ffprobe_json(p):
+    r = subprocess.run(["ffprobe", "-v", "quiet", "-print_format", "json",
+                        "-show_format", "-show_streams", str(p)],
+                       capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {}
+
+def qa_gate(out, video, narr_total):
+    """Verifica o resultado e salva qa.txt. Devolve (tudo_ok, linhas)."""
+    from PIL import Image
+    lines, ok_all = [], True
+    def check(name, ok, detail=""):
+        nonlocal ok_all
+        ok_all = ok_all and ok
+        lines.append(f"[{'PASS' if ok else 'FAIL'}] {name}"
+                     + (f" — {detail}" if detail else ""))
+    info = ffprobe_json(video) if video.exists() else {}
+    vstreams = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
+    astreams = [s for s in info.get("streams", []) if s.get("codec_type") == "audio"]
+    vdur = float(info.get("format", {}).get("duration", 0) or 0)
+    if vstreams:
+        w, h = vstreams[0].get("width"), vstreams[0].get("height")
+        check("video existe e tem 1920x1080", (w, h) == (1920, 1080), f"{w}x{h}")
+    else:
+        check("video existe e tem 1920x1080", False, "sem stream de video")
+    check("duracao do video bate com a narracao (+/-1s)",
+          abs(vdur - narr_total) <= 1.0, f"video {vdur:.1f}s x narracao {narr_total:.1f}s")
+    check("audio presente no video", bool(astreams),
+          f"{len(astreams)} stream(s) de audio" if astreams else "nenhum")
+    srt = out / "legenda.srt"
+    check("legenda .srt existe e nao esta vazia",
+          srt.exists() and srt.stat().st_size > 0,
+          f"{srt.stat().st_size} bytes" if srt.exists() else "arquivo ausente")
+    th = out / "thumbnail.jpg"
+    th_ok, th_detail = False, "arquivo ausente"
+    if th.exists():
+        try:
+            with Image.open(th) as im:
+                th_ok = im.size == (1280, 720)
+                th_detail = f"{im.size[0]}x{im.size[1]}"
+        except Exception as e:
+            th_detail = f"nao abre: {e}"
+    check("thumbnail 1280x720 existe e abre", th_ok, th_detail)
+    # frames pretos: blackdetect com duracao minima 0.5s (fades sao 0.4s)
+    black = None
+    if video.exists():
+        r = subprocess.run(["ffmpeg", "-v", "info", "-i", str(video),
+                            "-vf", "blackdetect=d=0.5:pic_th=0.98",
+                            "-an", "-f", "null", "-"],
+                           capture_output=True, text=True)
+        n_black = r.stderr.count("black_start")
+        black = n_black
+    check("sem trechos pretos (>=0.5s)", black == 0,
+          f"{black} trecho(s) preto(s)" if black is not None else "video ausente")
+    (out / "qa.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return ok_all, lines
 
 def main():
     ap = argparse.ArgumentParser()
@@ -150,6 +383,10 @@ def main():
     ap.add_argument("--out", required=True, help="pasta de saída")
     ap.add_argument("--titulo", default="Recap de Manhwa - Capítulo 1")
     ap.add_argument("--speaker", default=SPEAKER)
+    ap.add_argument("--reuse-audio", "--skip-narration", dest="reuse_audio",
+                    action="store_true",
+                    help="reutiliza <out>/_work/audio_*.mp3 ja gerados, "
+                         "sem chamar o TTS de novo (economiza cota)")
     args = ap.parse_args()
 
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
@@ -165,7 +402,13 @@ def main():
     audios, clips, srt, t = [], [], [], 0.0
     for i, (panel, texto) in enumerate(pairs):
         a = work / f"audio_{i+1:02d}.mp3"
-        dur = narrate(texto, a, args.speaker)
+        if args.reuse_audio and a.exists() and a.stat().st_size > 0:
+            dur = ffprobe_duration(a)
+            print(f"Reutilizando audio existente: {a.name} ({dur:.1f}s)")
+        else:
+            if args.reuse_audio:
+                print(f"AVISO: {a.name} nao existe, narrando de novo esse trecho")
+            dur = narrate(texto, a, args.speaker)
         dur = max(dur, 2.0)
         audios.append(a)
         c = work / f"clip_{i+1:02d}.mp4"
@@ -200,7 +443,16 @@ def main():
             f"texto grande em amarelo/vermelho com o nome do manhwa + 'CAP. 1', "
             f"fundo escuro com brilho.\n")
     (out / "titulo-descricao.txt").write_text(meta, encoding="utf-8")
-    print(f"PRONTO: {video} | duração {t:.1f}s | {video.stat().st_size/1e6:.1f} MB")
+
+    # thumbnail de verdade + QA gate (nunca dizer PRONTO se algo falhar)
+    make_thumbnail([p for p, _ in pairs], args.titulo, out / "thumbnail.jpg")
+    ok, qa_lines = qa_gate(out, video, t)
+    print("\n".join(qa_lines))
+    if ok:
+        print(f"PRONTO: {video} | duração {t:.1f}s | {video.stat().st_size/1e6:.1f} MB")
+    else:
+        print("ATENÇÃO: QA FALHOU — veja qa.txt, não considere o vídeo pronto "
+              "até corrigir os itens FAIL acima.")
 
 def fmt_srt(s):
     h, m = int(s // 3600), int(s // 60 % 60)
